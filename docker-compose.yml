@@ -1,0 +1,177 @@
+# Replication demo: chain (async, GTID) and Group Replication behind ProxySQL.
+# Start things with ./demo.sh (it names the services to start), not with a bare `docker compose up`.
+
+x-mysql: &mysql
+  image: mysql:8.4
+  restart: "no"
+  environment:
+    MYSQL_ROOT_PASSWORD: root
+  healthcheck:
+    test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"]
+    interval: 3s
+    timeout: 3s
+    retries: 60
+    start_period: 10s
+
+services:
+  # ---------------------------------------------------------------- chain
+  source:
+    <<: *mysql
+    profiles: ["chain"]
+    hostname: paystrata-db01
+    networks:
+      default:
+        aliases: [paystrata-db01]
+    command: ["--server-id=1", "--report-host=paystrata-db01"]
+    volumes:
+      - ./conf/chain.cnf:/etc/mysql/conf.d/demo.cnf:ro
+    ports: ["127.0.0.1:3310:3306"]
+
+  replica1:
+    <<: *mysql
+    profiles: ["chain"]
+    hostname: paystrata-db02
+    networks:
+      default:
+        aliases: [paystrata-db02]
+    command: ["--server-id=2", "--report-host=paystrata-db02"]
+    volumes:
+      - ./conf/chain.cnf:/etc/mysql/conf.d/demo.cnf:ro
+    ports: ["127.0.0.1:3311:3306"]
+
+  replica2:
+    <<: *mysql
+    profiles: ["chain"]
+    hostname: paystrata-db03
+    networks:
+      default:
+        aliases: [paystrata-db03]
+    command: ["--server-id=3", "--report-host=paystrata-db03"]
+    volumes:
+      - ./conf/chain.cnf:/etc/mysql/conf.d/demo.cnf:ro
+    ports: ["127.0.0.1:3312:3306"]
+
+  # ---------------------------------------------------------------- group
+  mysql1:
+    <<: *mysql
+    restart: unless-stopped   # clone makes mysqld restart; without this the container would stay down
+    profiles: ["group"]
+    hostname: paystrata-gr01
+    networks:
+      default:
+        aliases: [paystrata-gr01]
+    command: ["--server-id=11", "--report-host=paystrata-gr01", "--loose-group_replication_local_address=paystrata-gr01:33061"]
+    volumes:
+      - ./conf/group.cnf:/etc/mysql/conf.d/demo.cnf:ro
+      - ./sql:/sql:ro
+    ports: ["127.0.0.1:3321:3306"]
+
+  mysql2:
+    <<: *mysql
+    restart: unless-stopped   # clone makes mysqld restart; without this the container would stay down
+    profiles: ["group"]
+    hostname: paystrata-gr02
+    networks:
+      default:
+        aliases: [paystrata-gr02]
+    command: ["--server-id=12", "--report-host=paystrata-gr02", "--loose-group_replication_local_address=paystrata-gr02:33061"]
+    volumes:
+      - ./conf/group.cnf:/etc/mysql/conf.d/demo.cnf:ro
+      - ./sql:/sql:ro
+    ports: ["127.0.0.1:3322:3306"]
+
+  mysql3:
+    <<: *mysql
+    restart: unless-stopped   # clone makes mysqld restart; without this the container would stay down
+    profiles: ["group"]
+    hostname: paystrata-gr03
+    networks:
+      default:
+        aliases: [paystrata-gr03]
+    command: ["--server-id=13", "--report-host=paystrata-gr03", "--loose-group_replication_local_address=paystrata-gr03:33061"]
+    volumes:
+      - ./conf/group.cnf:/etc/mysql/conf.d/demo.cnf:ro
+      - ./sql:/sql:ro
+    ports: ["127.0.0.1:3323:3306"]
+
+  proxysql:
+    image: ${PROXYSQL_IMAGE:-proxysql/proxysql:2.7.3}
+    profiles: ["group"]
+    hostname: proxysql
+    restart: "no"
+    volumes:
+      - ./conf/proxysql.cnf:/etc/proxysql.cnf
+    ports:
+      - "127.0.0.1:6033:6033"   # application traffic
+      - "127.0.0.1:6032:6032"   # admin interface
+
+  # Tiny container with the mysql client: runs the "application" and talks to the ProxySQL admin port.
+  client:
+    image: mysql:8.4
+    profiles: ["group"]
+    hostname: client
+    restart: "no"
+    entrypoint: ["sleep", "infinity"]
+
+  # MySQL Shell (mysqlsh): the official mysql:8.4 image already contains it. To use another image: MYSQLSH_IMAGE=<image with mysqlsh>
+  shell:
+    image: ${MYSQLSH_IMAGE:-mysql:8.4}
+    profiles: ["group"]
+    hostname: paystrata-shell
+    restart: "no"
+    entrypoint: ["sleep", "infinity"]
+
+  # ---------------------------------------------------------------- galera (Percona XtraDB Cluster, topology 3)
+  # 3 nodes in the lab (2 writers + 1 reader); the slides draw 5. To use another image: PXC_IMAGE=<image>
+  pxc1:
+    <<: *mysql
+    image: ${PXC_IMAGE:-percona/percona-xtradb-cluster:8.4}
+    profiles: ["galera"]
+    hostname: paystrata-px01
+    networks:
+      default:
+        aliases: [paystrata-px01]
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      XTRABACKUP_PASSWORD: xtrabackup
+      CLUSTER_NAME: paystrata_pxc
+    command: ["--wsrep-new-cluster", "--wsrep-log-conflicts=ON"]    # bootstrap node: only the first start of the cluster
+    ports: ["127.0.0.1:3331:3306"]
+
+  pxc2:
+    <<: *mysql
+    image: ${PXC_IMAGE:-percona/percona-xtradb-cluster:8.4}
+    profiles: ["galera"]
+    hostname: paystrata-px02
+    networks:
+      default:
+        aliases: [paystrata-px02]
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      XTRABACKUP_PASSWORD: xtrabackup
+      CLUSTER_NAME: paystrata_pxc
+      CLUSTER_JOIN: paystrata-px01
+    command: ["--wsrep-log-conflicts=ON"]
+    volumes:
+      - ./conf/galera.cnf:/etc/percona-xtradb-cluster.conf.d/demo.cnf:ro
+      - ./conf/pxc-certs:/certs:ro
+    ports: ["127.0.0.1:3332:3306"]
+
+  pxc3:
+    <<: *mysql
+    image: ${PXC_IMAGE:-percona/percona-xtradb-cluster:8.4}
+    profiles: ["galera"]
+    hostname: paystrata-px03
+    networks:
+      default:
+        aliases: [paystrata-px03]
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      XTRABACKUP_PASSWORD: xtrabackup
+      CLUSTER_NAME: paystrata_pxc
+      CLUSTER_JOIN: paystrata-px01
+    command: ["--wsrep-log-conflicts=ON"]
+    volumes:
+      - ./conf/galera.cnf:/etc/percona-xtradb-cluster.conf.d/demo.cnf:ro
+      - ./conf/pxc-certs:/certs:ro
+    ports: ["127.0.0.1:3333:3306"]

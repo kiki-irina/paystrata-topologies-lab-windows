@@ -1,0 +1,22 @@
+[mysqld]
+# Group Replication, single-primary. server-id, report-host and the local address come from docker-compose.yml.
+# MySQL 8.4 disables mysql_native_password by default; the demo users used by ProxySQL need it.
+mysql_native_password     = ON
+
+log_bin                   = mysql-bin
+gtid_mode                 = ON
+enforce_gtid_consistency  = ON
+log_replica_updates       = ON
+innodb_buffer_pool_size   = 128M
+
+plugin_load_add           = group_replication.so
+# MySQL Shell addInstance(..., {recoveryMethod: 'clone'}) needs the clone plugin on donor and recipient.
+plugin_load_add           = mysql_clone.so
+loose-group_replication_group_name                       = aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
+loose-group_replication_start_on_boot                    = OFF
+loose-group_replication_group_seeds                      = paystrata-gr01:33061,paystrata-gr02:33061,paystrata-gr03:33061
+loose-group_replication_bootstrap_group                  = OFF
+loose-group_replication_single_primary_mode              = ON
+loose-group_replication_enforce_update_everywhere_checks = OFF
+# The recovery user uses caching_sha2_password; without SSL the donor must hand out its RSA public key.
+loose-group_replication_recovery_get_public_key          = ON

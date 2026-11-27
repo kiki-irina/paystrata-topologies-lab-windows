@@ -1,0 +1,113 @@
+PAYSTRATA TOPOLOGIES LAB: WINDOWS (WSL2) SETUP
+==============================================
+
+The lab is the same as the Mac one: the same steps, the same docker-compose.yml, the same tests.
+On Windows the scripts run in WSL2 (a real Ubuntu inside Windows), because they are bash scripts.
+Docker Desktop runs the containers. ./step1_chain.sh ... ./step6_galera.sh work as in LAB_GUIDE.txt.
+Only one thing differs: "./demo.sh terminals ..." opens Windows Terminal tabs instead of macOS Terminal.
+
+
+WHAT YOU NEED (ONCE)
+--------------------
+1. Windows 10 (22H2) or 11 with Docker Desktop (WSL 2 backend, the default).
+   https://www.docker.com/products/docker-desktop/
+   With WSL 2 the CPU and memory limits are set in %UserProfile%\.wslconfig (section 3).
+2. WSL2 with Ubuntu (section 1). The lab commands run in the Ubuntu terminal, not in cmd and
+   not in PowerShell. PowerShell is only for the "wsl" commands.
+3. Git inside Ubuntu (section 5).
+4. Ports 3310-3312, 3321-3323, 3331-3333, 6032 and 6033 free.
+5. Optional: Windows Terminal (the default terminal on Windows 11). It lets ./demo.sh terminals
+   open the T1..T4 tabs for you. Without it, the script prints one command per terminal and you
+   paste each one in its own Ubuntu window.
+
+Start Docker Desktop and wait until it says "Engine running".
+
+
+1. INSTALL WSL2 + UBUNTU  (PowerShell as Administrator, once)
+-------------------------------------------------------------
+    wsl --install -d Ubuntu
+    (restart Windows if it asks; then open "Ubuntu" from the Start menu and create a user)
+    wsl --set-default-version 2
+    wsl -l -v                              Ubuntu must show VERSION 2
+
+
+2. INSTALL DOCKER DESKTOP
+-------------------------
+Download Docker Desktop for Windows. In Settings:
+    General              "Use the WSL 2 based engine"  ON
+    Resources > WSL integration   "Enable integration with my default WSL distro" ON, and Ubuntu ON
+Apply & restart. In the Ubuntu terminal:
+
+    docker compose version
+    docker run --rm hello-world
+
+Both must work. The scripts use "docker compose" (or "docker-compose") automatically.
+
+
+3. GIVE WSL2 ENOUGH CPU AND MEMORY
+----------------------------------
+In Windows, create C:\Users\<your user>\.wslconfig (a text file, no .txt extension):
+
+    [wsl2]
+    memory=8GB
+    processors=4
+
+Galera (step 6) starts three Percona nodes next to the chain and the group, so if step 6 is slow or a
+node is killed, raise memory (for example 10GB). Apply it in PowerShell:
+
+    wsl --shutdown
+
+Then open Ubuntu again and Docker Desktop. Check inside Ubuntu:
+
+    nproc            number of CPUs
+    free -h          memory
+
+
+4. PUT THE LAB IN THE LINUX FILE SYSTEM  (important)
+----------------------------------------------------
+Clone or copy the repository into your Ubuntu home, NOT under /mnt/c/...:
+
+    cd ~
+    git clone https://github.com/kiki-irina/paystrata-topologies-lab-windows.git
+    cd paystrata-topologies-lab-windows
+    chmod +x *.sh
+
+Why: under /mnt/c the files are slow, the MySQL config files look world-writable and mysqld ignores
+them ("config file is world-writable, ignoring"), and Windows line endings (CRLF) break the scripts
+("bad interpreter", "\r: command not found").
+
+If you already have CRLF files:     sudo apt install -y dos2unix && dos2unix *.sh conf/*
+
+
+5. TOOLS INSIDE UBUNTU  (once)
+------------------------------
+    sudo apt update
+    sudo apt install -y git
+
+
+6. RUN THE LAB
+--------------
+Everything is exactly as in LAB_GUIDE.txt, in the Ubuntu terminal:
+
+    ./step1_chain.sh
+    ./step2_lag.sh
+    ./step3_broken.sh              (guided: you type the SQL)
+    ./step4_repoint.sh
+    ./step5_group.sh               (guided)
+    ./step6_galera.sh              (guided; in class: if time allows)
+    ./clean.sh                     destroy everything
+
+Open the T1..T4 sessions:            ./demo.sh terminals chain     (or: group, galera)
+From Windows tools (DBeaver, etc.):  127.0.0.1 ports 3310-3312 (chain), 3321-3323 (group),
+                                     3331-3333 (galera), 6033 (proxy), 6032 (admin)
+
+
+TROUBLESHOOTING
+---------------
+"bad interpreter: /usr/bin/env bash^M"       CRLF line endings: dos2unix *.sh (see 4)
+"mysqld: ... config file ... world-writable" the lab is under /mnt/c: move it to ~ (see 4)
+"docker: command not found" in Ubuntu         Docker Desktop > Settings > Resources > WSL integration: Ubuntu ON
+terminals: no window opens                    open one Ubuntu terminal per printed line (bash /tmp/repl-demo-term.XXXX)
+A node is killed or very slow                 raise memory in .wslconfig, wsl --shutdown, retry
+Ports are busy                                another program uses them (netstat -ano in PowerShell), or change docker-compose.yml
+Free the memory after the lab                 PowerShell: wsl --shutdown

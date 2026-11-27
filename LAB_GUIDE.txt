@@ -1,0 +1,420 @@
+PAYSTRATA LAB: REPLICATION TOPOLOGIES AND INCIDENTS
+===================================================
+
+THE STORY
+---------
+PayStrata keeps its payments in MySQL 8.4. The first design is a CHAIN: the source feeds
+replica1, and replica1 feeds replica2 (asynchronous, GTID based). It is cheap, but the
+chain has three weak points, and you reproduce each of them:
+  1. replica1 is slow, and replica2 is slow with it (lag travels down the chain).
+  2. someone edits a row on a replica "just this once", and replication stops (error 1062).
+  3. replica2 does not need replica1 at all: you re-point it to the source, without losing
+     or repeating a single transaction (GTID auto-position).
+Then the company moves to a 3-node GROUP REPLICATION cluster behind ProxySQL, and an old
+habit causes a new incident: a schema change made with sql_log_bin=0 on the secondaries
+makes them leave the group (error 1677), and ProxySQL moves them to the offline hostgroup.
+Finally, topology 3, PERCONA XTRADB CLUSTER (Galera, every node takes writes): two writers change the
+same row and the cluster aborts one of them (error 1213). Multi-writer has a different contract.
+
+This lab is the practical part of the deck "Session 3: Replication Topologies and Incidents".
+
+
+THE ORDER (the chain lives from step 1 to step 4, the group is built in step 5, Galera in step 6)
+-------------------------------------------------------------------------------
+STEP 1  ./step1_chain.sh     build source -> replica1 -> replica2; check the state
+STEP 2  ./step2_lag.sh       TEST 1: lock replica1, write on the source, watch the lag
+STEP 3  ./step3_broken.sh    TEST 2: replica2 breaks (1062), then the fix, then the prevention
+STEP 4  ./step4_repoint.sh   TEST 3: re-point replica2 to the source with GTID auto-position
+        --> run ./step2_lag.sh and ./demo.sh lag again, to show the impact of having 2 independent replicas
+            (replica1 locked again: replica2 now reads from the source, so it no longer falls behind)
+
+STEP 5  ./step5_group.sh     TEST 4: 3-node Group Replication + ProxySQL, DDL without binlog
+STEP 6  ./step6_galera.sh    TEST 5: 3-node Percona XtraDB Cluster (Galera), two writers, one row (error 1213)
+
+Then:   ./clean.sh           destroy everything
+        ./run_all.sh         steps 1-6 without stops (short lock), then a clean destroy
+
+STEP 3, STEP 5 AND STEP 6 ARE GUIDED (steps 1, 2 and 4 run their SQL themselves)
+  In step 3 you type every SQL statement yourself, in the sessions you opened (T1 source, T2 replica1,
+  T3 replica2). The script only prints WHAT to type and in WHICH session, waits for your Enter in T0, and
+  then CHECKS the result. If something is missing it says what, and waits again.
+
+Steps 2-4 build on each other: run them in this order. Step 4 needs the fix of step 3.
+Any step that goes wrong: ./demo.sh reset-chain (or reset-group, reset-galera) gives a clean start.
+
+
+QUICK RUN: BUILD, OPEN 3 SESSIONS, INSERT, SELECT, ALTER (copy, paste, no scrolling)
+==========================================================================================
+Everything in this block is in the order you do it. [T0] is the terminal where you start the lab,
+[T1] [T2] [T3] are the three sessions. Write ONLY in T1; T2 and T3 are for SELECT.
+
+ 1. BUILD THE CHAIN
+    [T0]  ./step1_chain.sh
+          Wait for the end of the report: source, replica1, replica2 all with 3 payments and
+          9 customers, database "bank" = yes.
+
+ 2. OPEN THE 3 SESSIONS (one new terminal window each, or ./demo.sh terminals chain opens them)
+    [T1] source (master):
+          docker exec -it -e MYSQL_PWD=root repl-demo-source-1 mysql -uroot bank
+    [T2] replica1 (slave1):
+          docker exec -it -e MYSQL_PWD=root repl-demo-replica1-1 mysql -uroot bank
+    [T3] replica2 (slave2):
+          docker exec -it -e MYSQL_PWD=root repl-demo-replica2-1 mysql -uroot bank
+
+ 3. TEST A: INSERT 10 ROWS ON THE SOURCE, SELECT THEM ON THE REPLICAS
+    [T1]  SELECT COUNT(*) FROM customers;
+          -- 9
+    [T1]  INSERT INTO customers (id, email) VALUES
+            (101,'new101@example.com'),(102,'new102@example.com'),(103,'new103@example.com'),
+            (104,'new104@example.com'),(105,'new105@example.com'),(106,'new106@example.com'),
+            (107,'new107@example.com'),(108,'new108@example.com'),(109,'new109@example.com'),
+            (110,'new110@example.com');
+    [T1]  SELECT COUNT(*) FROM customers;
+          -- 19
+    [T2]  SELECT COUNT(*) FROM customers;
+          -- 19
+    [T3]  SELECT COUNT(*) FROM customers;
+          -- 19  (replica2 is one hop later: if you see 9, run it again)
+    [T2]  SELECT id, email FROM customers WHERE id >= 101 ORDER BY id;
+    [T3]  SELECT id, email FROM customers WHERE id >= 101 ORDER BY id;
+          -- the same 10 rows on both
+    [T1] [T2] [T3]  SELECT @@global.gtid_executed;
+          -- the range of the source's UUID (the one on the source's line) is the same on all three
+          -- and went up by 1 (one INSERT = one transaction). Other UUIDs with 1-5 are the local
+          -- startup transactions of a server; replica2 also lists replica1's (the chain passes them on).
+
+ 4. TEST B: CHANGE A COLUMN ON THE SOURCE (DDL replicates too)
+    [T1] [T2] [T3]  SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE FROM information_schema.COLUMNS
+                     WHERE TABLE_SCHEMA='bank' AND TABLE_NAME='customers' AND COLUMN_NAME='email';
+          -- varchar(100) on all three
+    [T1]  ALTER TABLE customers MODIFY email VARCHAR(150) NOT NULL;
+    [T2] [T3]  (the same SELECT on information_schema.COLUMNS again)
+          -- varchar(150) on both replicas
+    [T2]  SHOW INDEX FROM customers;
+          -- uq_email is still there (Non_unique = 0)
+    [T1] [T2] [T3]  SELECT COUNT(*) FROM customers;
+          -- 19 everywhere
+    The ALTER is harmless for the next steps. Never run it on a replica: it would not replicate and the
+    schemas would diverge (step 3, and the incident of step 5).
+
+ 5. TEST 1: LAG TRAVELS DOWN THE CHAIN
+    [T0]  ./step2_lag.sh        (it locks replica1 and writes on the source; do not press Enter yet)
+    While the script waits (after "WATCH ..."), look at the three servers. Run each line in T1, T2, T3
+    and run it again 10 seconds later:
+    [T1] [T2] [T3]  SELECT COUNT(*) FROM payments;
+          -- T1 (source): the number goes up by about 1 every second, the application keeps writing.
+          -- T2 (replica1) and T3 (replica2): the SAME number every time, they stand still.
+    [T1] [T2] [T3]  SHOW PROCESSLIST;
+          -- T1 source:   a "Binlog Dump GTID" thread (it feeds replica1, state "Source has sent all binlog
+          --              to replica; waiting for more updates"). The source is healthy and working.
+          -- T2 replica1: the I/O thread is fine ("Waiting for source to send event": it keeps downloading),
+          --              the SQL thread is stuck ("Waiting for table metadata lock"), and one more session
+          --              runs "SELECT SLEEP(300)" with a TIME that keeps growing: that is the lock holder.
+          -- T3 replica2: both threads idle ("Replica has read all relay log; waiting for more updates"):
+          --              nothing is wrong on replica2 itself, it just has nothing new to apply.
+    [T2] SELECT COUNT(*) FROM payments;   again after the unlock (Enter in T0): it catches up, then T3 does.
+
+ 6. CONTINUE WITH THE INCIDENTS (leave T1-T3 open, they are useful for the next steps)
+    [T0]  ./step3_broken.sh     (replica2 breaks, fix, prevention)
+    [T0]  ./step4_repoint.sh    (re-point replica2 to the source)
+    [T0]  ./step5_group.sh      (Group Replication + ProxySQL, in its own containers)
+    [T0]  ./clean.sh            (destroys everything)
+    If a session says "MySQL server has gone away" after a step rebuilt the chain: close it and open it again.
+
+
+WHY A 3-NODE GROUP
+  A group needs a MAJORITY. With 3 members, one failure leaves 2 of 3, which is still a
+  majority. Test 4 removes the two secondaries from the group but keeps the primary serving.
+
+
+FILES IN THIS FOLDER
+--------------------
+  LAB_GUIDE.txt            this guide
+  docker-compose.yml       source, replica1, replica2 (profile chain); mysql1-3, proxysql, client, shell (profile group); pxc1-3 (profile galera)
+  conf/                    chain.cnf (GTID chain), group.cnf (Group Replication), proxysql.cnf
+  demo.sh                  the engine: every step script is a thin wrapper around it
+  step1_chain.sh ... step6_galera.sh, lib_stage.sh (the guided prompt used by the guided steps)
+  run_all.sh, clean.sh
+
+
+SETUP (ONCE)
+------------
+1. Windows 10 (22H2) or 11, Docker Desktop with the WSL 2 backend, and WSL2 with Ubuntu.
+   The full setup (WSL2, Docker Desktop, .wslconfig) is in WINDOWS_SETUP.txt.
+   Give WSL2 enough CPU and memory in C:\Users\<you>\.wslconfig (see WINDOWS_SETUP.txt, section 3).
+2. Run EVERY command in the Ubuntu terminal, in the Linux file system (~), not under /mnt/c. Check:
+       docker compose version
+3. Make the scripts executable if needed:
+       chmod +x *.sh
+Free ports: 3310-3312 (chain), 3321-3323 (group), 3331-3333 (galera), 6032 and 6033 (ProxySQL), on 127.0.0.1.
+Nothing else to install in Ubuntu except git (sudo apt install -y git).
+
+
+THE ENVIRONMENT
+---------------
+
+SERVER NAMES
+  What you see in SELECT @@hostname, SHOW REPLICA STATUS and the group view, and the container behind it:
+    paystrata-db01   source (master)      container repl-demo-source-1     port 3310
+    paystrata-db02   replica1 (slave1)    container repl-demo-replica1-1   port 3311
+    paystrata-db03   replica2 (slave2)    container repl-demo-replica2-1   port 3312
+    paystrata-gr01   mysql1 (primary)     container repl-demo-mysql1-1     port 3321
+    paystrata-gr02   mysql2               container repl-demo-mysql2-1     port 3322
+    paystrata-gr03   mysql3               container repl-demo-mysql3-1     port 3323
+  The docker commands keep using the container names; SQL and the status output use the paystrata-* names.
+
+  source, replica1, replica2   MySQL 8.4, GTID on, log_replica_updates on. ports 3310-3312
+                               root password: root. Database: bank (payments, customers)
+  mysql1, mysql2, mysql3       MySQL 8.4, Group Replication, single-primary. mysql1 is the PRIMARY.
+                               ports 3321-3323
+  proxysql                     user "app"/"app" on 6033, admin "radmin"/"radmin" on 6032
+  client                       small container with the mysql client; it is the "application"
+
+ProxySQL:
+  HG10 = writer, HG11 = backup writer, HG20 = readers, HG30 = offline.
+  writer_is_also_reader=1: the primary is also in HG20 with weight 1; mysql2 and mysql3 have
+  weight 1000, so almost all reads go to the secondaries, and the primary is the fallback.
+  Rules: ^SELECT .* FOR UPDATE -> HG10;  ^SELECT -> HG20;  everything else -> HG10 (default).
+
+Two options for every step:   STEP=1 ./step3_broken.sh    waits for Enter before each command
+                              LOCK_SECONDS=60 ./step2_lag.sh   shorter lock in test 1
+Open one terminal per node:   ./demo.sh terminals chain     (or: group, galera)    opens Windows Terminal tabs
+
+
+HOW TO CONNECT TO EACH SERVER (reference; the quick run above already has what you need)
+-----------------------------
+Open one terminal per server and keep it open (or ./demo.sh terminals chain  /  group, which opens them).
+No mysql client on Windows is needed: you enter the container and use the client inside it.
+The containers are named repl-demo-<service>-1.
+
+  CHAIN (start it with step 1)
+    server               container               open a session
+    source (master)      repl-demo-source-1      docker exec -it -e MYSQL_PWD=root repl-demo-source-1 mysql -uroot bank
+    replica1 (slave1)    repl-demo-replica1-1    docker exec -it -e MYSQL_PWD=root repl-demo-replica1-1 mysql -uroot bank
+    replica2 (slave2)    repl-demo-replica2-1    docker exec -it -e MYSQL_PWD=root repl-demo-replica2-1 mysql -uroot bank
+
+  GROUP (start it with step 5)
+    mysql1 (primary)     repl-demo-mysql1-1      docker exec -it -e MYSQL_PWD=root repl-demo-mysql1-1 mysql -uroot bank
+    mysql2               repl-demo-mysql2-1      docker exec -it -e MYSQL_PWD=root repl-demo-mysql2-1 mysql -uroot bank
+    mysql3               repl-demo-mysql3-1      docker exec -it -e MYSQL_PWD=root repl-demo-mysql3-1 mysql -uroot bank
+    ProxySQL admin       repl-demo-client-1      docker exec -it -e MYSQL_PWD=radmin repl-demo-client-1 mysql -h proxysql -P6032 -uradmin
+    the application      repl-demo-client-1      docker exec -it -e MYSQL_PWD=app repl-demo-client-1 mysql -h proxysql -P6033 -uapp bank
+                         (the application goes through ProxySQL: writes land on HG10, SELECTs on HG20)
+
+  Passwords: root = root on every MySQL server;  app / app;  ProxySQL admin radmin / radmin;
+             replication users repl / replpass (chain) and rpl_user / rplpass (group).
+
+  If you have a mysql client on Windows (DBeaver, etc.), every server is also published on 127.0.0.1:
+    source 3310, replica1 3311, replica2 3312      mysql -h127.0.0.1 -P3310 -uroot -proot bank
+    mysql1 3321, mysql2 3322, mysql3 3323          mysql -h127.0.0.1 -P3321 -uroot -proot bank
+    ProxySQL: application 6033, admin 6032         mysql -h127.0.0.1 -P6032 -uradmin -pradmin
+  (a client 8.x may need --get-server-public-key; the container client above never does)
+
+  Quick checks, in any session:
+    SELECT @@hostname, @@server_id, @@read_only, @@super_read_only;     which server am I on, can I write?
+    SHOW REPLICA STATUS\G                                             on replica1 / replica2
+    SELECT MEMBER_HOST, MEMBER_STATE, MEMBER_ROLE FROM performance_schema.replication_group_members;   group
+  Do not type writes on a replica unless the step tells you to: that is exactly the incident of step 3.
+  The containers' list:  docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+
+
+STEP 1: THE CHAIN
+-----------------
+    ./step1_chain.sh
+
+Creates the repl user, the bank database, starts the replication with SOURCE_AUTO_POSITION=1
+and waits until both replicas have everything. It ends with the lag table.
+Expected: replica1 and replica2 "SQL run" = Yes, counter 0, "missing vs source" empty.
+
+By hand:   docker-compose -p repl-demo exec -e MYSQL_PWD=root replica2 mysql -uroot -e "SHOW REPLICA STATUS\G"
+
+
+STEP 2: TEST 1, THE LAG TRAVELS DOWN THE CHAIN
+----------------------------------------------
+    ./step2_lag.sh                    (LOCK_SECONDS=300 by default, like the deck)
+
+  T1  the source gets one INSERT per second
+  T2  replica1 runs LOCK TABLES bank.payments READ; SELECT SLEEP(...)   (a long ALTER or UPDATE)
+Then it prints the lag table three times. The columns:
+  SQL run            is the applier thread running?
+  sec_behind         Seconds_Behind_Source, what most dashboards show
+  downloaded, not applied   events received in the relay log but not yet applied
+  missing vs source  GTID_SUBTRACT(source, replica): the real backlog
+Expected: replica1 downloads and cannot apply (its SQL thread waits for the lock) and its sec_behind
+grows. replica2 shows sec_behind 0 the whole time, and that is the trap: replica2 only reads replica1's
+binlog, replica1 writes nothing new while it is blocked, so replica2 is up to date with replica1 and
+not with the source. The last column ("missing vs source") shows the truth: both replicas miss the same
+transactions. The script also prints gtid_executed of replica1 and of the source: replica1's does not move.
+Compare GTIDs with the source (or use a heartbeat table), never the counter alone.
+While the lock is on, check the three servers by hand (same commands as in QUICK RUN, step 5):
+    SELECT COUNT(*) FROM payments;   on source it grows every second, on replica1 and replica2 it does not move
+    SHOW PROCESSLIST;                source: Binlog Dump GTID thread working; replica1: SQL thread "Waiting for
+                                     table metadata lock" and the SELECT SLEEP(...) session holding the lock;
+                                     replica2: threads idle, nothing new to apply
+Press Enter: UNLOCK TABLES. replica1 catches up, then replica2.
+
+
+STEP 3: TEST 2, THE BROKEN REPLICA
+----------------------------------
+    ./step3_broken.sh
+
+  T3  on replica2, with sql_log_bin=0: UPDATE bank.customers SET email='shared@example.com' WHERE id=7
+  T1  on the source: UPDATE ... SET email='shared@example.com' WHERE id=9   (unique column)
+Expected: replica2 SQL thread stopped, Last_SQL_Errno 1062 (Duplicate entry), I/O thread still
+running. replica1 is fine. The data diverged without any GTID telling you.
+FIX: undo the local change on replica2 (sql_log_bin=0), START REPLICA SQL_THREAD, then verify the
+three tables with CHECKSUM TABLE (the deck uses pt-table-checksum, the quick version is enough here).
+PREVENT: SET GLOBAL super_read_only=ON on the replica; the same UPDATE now fails (ERROR 1290).
+
+
+  WHERE IT FAILED, on replica2 (T3):
+      SELECT * FROM performance_schema.replication_applier_status_by_worker\G
+  (the demo adds WHERE LAST_ERROR_NUMBER <> 0 to show only the failed worker; without it you also see the
+  idle workers). Read: LAST_ERROR_NUMBER = 1062, LAST_ERROR_MESSAGE = Duplicate entry ... for key
+  'customers.uq_email', LAST_ERROR_TIMESTAMP, and APPLYING_TRANSACTION = the GTID of the failed
+  transaction (the one the skip case below uses).
+  FIX WITHOUT KNOWING THE OLD VALUE: the source is the reference. ./demo.sh test2 fix only looks and
+  suggests, you run the steps by hand:
+    1. [T1] SELECT id, email FROM bank.customers WHERE id=7;           the correct value
+    2. [T3] SET sql_log_bin=0; UPDATE bank.customers SET email='<that value>' WHERE id=7;
+    3. [T3] START REPLICA SQL_THREAD;
+    4. [T3] SHOW REPLICA STATUS\G                                      SQL running = Yes, no error
+    5. [T1] [T2] [T3] CHECKSUM TABLE bank.customers;                   same value on all three
+  When you finish the 5 steps, press Enter in T0: the script checks that replica2 is running with no
+  error, that it caught up with the source, and that CHECKSUM TABLE is the same on all three. It prints OK, or
+  says what is still wrong (SQL thread stopped, still the duplicate, data differs) and waits for you to try again.
+  The diff printed by the script: id 7 is the local change, id 9 is only the pending event (it is applied
+  by itself after step 3). On big tables: pt-table-checksum finds the tables that differ, pt-table-sync
+  --print shows the statements.
+  SKIP, the other case (./demo.sh test2 skip, run at the end of step 3):
+    the source inserts row 50, someone deletes it by hand on replica2, then the source deletes it too.
+    replica2 stops with error 1032 (cannot find the row to delete). The end state is already identical
+    (no row 50 on either server), so the transaction can be skipped with an empty transaction that has
+    the same GTID:
+        STOP REPLICA; SET GTID_NEXT='<uuid:n>'; BEGIN; COMMIT; SET GTID_NEXT='AUTOMATIC'; START REPLICA;
+    Then CHECKSUM TABLE gives the same value on all three servers.
+    Rule: skip only after you proved the end state is the same. Skipping the 1062 of the first case would
+    hide a real difference.
+
+
+STEP 4: TEST 3, RE-POINT REPLICA2 TO THE SOURCE
+-----------------------------------------------
+    ./step4_repoint.sh
+
+  - replica2 is stopped and 10 transactions are written on the source
+  - CHANGE REPLICATION SOURCE TO SOURCE_HOST='source', SOURCE_AUTO_POSITION=1; START REPLICA
+  - replica2 tells the source which GTIDs it already has and receives only the missing ones
+Expected: replicating_from = source, missing vs source empty, same COUNT(*) on source and replica2.
+Proof: replica1 is locked again, 5 more rows are written, and replica2 still receives them.
+Trade-off: the source now serves two replicas, and its binlogs must still contain the GTIDs that
+replica2 is missing (if they were purged, auto-position fails).
+
+
+STEP 5: TEST 4, A SCHEMA CHANGE THAT SKIPPED THE BINLOG
+-------------------------------------------------------
+    ./step5_group.sh
+
+Builds the group (mysql1 bootstraps, mysql2 and mysql3 join by distributed recovery) and ProxySQL,
+about 2 minutes. Then, with the application writing through ProxySQL:
+  - mysql2 and mysql3: super_read_only=OFF; sql_log_bin=0; ALTER TABLE bank.payments
+    MODIFY account_ref INT NOT NULL;  (the bypass: the DDL is never in the binlog)
+  - the primary still has VARCHAR; its next transaction cannot be applied on the secondaries
+Expected: error 1677 (column type mismatch) in replication_applier_status_by_worker; the members
+go to ERROR and leave the group (default exit action READ_ONLY), ProxySQL moves them to HG30
+(OFFLINE). The reads that were spread over the secondaries now go to the primary.
+Reset:  ./demo.sh reset-group
+
+REJOIN (as in production, without rebuilding the group): the step opens T5 = MySQL Shell on the primary
+(docker exec -it repl-demo-shell-1 mysqlsh --js root:root@paystrata-gr01:3306 --cluster). The group was
+adopted as an InnoDB Cluster, so `cluster` is already defined. In T5:
+    cluster.status()
+    cluster.rejoinInstance("root:root@paystrata-gr02:3306")      -> fails again (see below)
+    cluster.removeInstance("root:root@paystrata-gr02:3306", {force: true})
+    cluster.addInstance("root:root@paystrata-gr02:3306", {recoveryMethod: "clone"})
+    (the same for paystrata-gr03, then cluster.status())
+
+WHY rejoinInstance FAILS HERE: AdminAPI sees the node as "safely usable" and tries incremental recovery,
+which only replays binlog events from a donor. The ALTER ran with sql_log_bin=0, so it is in no binlog:
+the node keeps the INT column, the donor sends VARCHAR rows and the same error comes back:
+"Column 1 of table 'bank.payments' cannot be converted from type 'varchar(80(bytes))' to type 'int'" (1677).
+Only a full copy repairs it: removeInstance + addInstance with clone (needs the clone plugin, loaded in
+conf/group.cnf), or fixing the schema by hand. In Galera terms: incremental recovery is like IST, clone is like SST.
+
+Look at it at any time:
+    ./demo.sh status group
+    docker compose -p repl-demo exec -e MYSQL_PWD=radmin client mysql -h proxysql -P6032 -uradmin -t \
+      -e "SELECT hostgroup_id, hostname, status, weight FROM runtime_mysql_servers ORDER BY 1,2"
+
+
+STEP 6: TEST 5 (IN CLASS: IF TIME ALLOWS), TWO WRITERS CHANGE THE SAME ROW (PERCONA XTRADB CLUSTER / GALERA)
+------------------------------------------------------------------------------------------------------------
+  Run:  ./step6_galera.sh      (guided)      or      ./demo.sh up-galera ; ./demo.sh test5      (automatic)
+  The lab builds 3 nodes (paystrata-px01..03); the slides draw 5. Every node accepts writes. The image is
+  percona/percona-xtradb-cluster:8.4 (override with PXC_IMAGE=...). pxc2 and pxc3 join pxc1 with a full copy of the data (SST),
+  so the first start takes about 3 minutes. If the image does not start, tell me the error.
+
+  What you type (terminals T1 = pxc1, T2 = pxc2, T3 = pxc3, T4 = monitor):
+    T1:  BEGIN;  UPDATE bank.payments SET amount = amount + 1 WHERE id = 1;     (do not commit)
+    T2:  UPDATE bank.payments SET amount = amount + 100 WHERE id = 1;           (commits at once)
+    T1:  COMMIT;                                                                 -> ERROR 1213 (40001): Deadlock found ...
+    T1, T2, T3:  SELECT amount FROM bank.payments WHERE id = 1;                  -> the same value everywhere (T2 won)
+
+  WHY: Galera does not wait for a lock on the other node. A transaction runs locally; at COMMIT its write-set is certified by
+  the whole cluster. T2's write-set was certified first, so T1's conflicting transaction is aborted (brute-force abort) and the
+  application gets error 1213. The application must retry. This is the price of multi-writer. Compare with Group Replication
+  single-primary, where only one node takes writes and this conflict cannot happen between nodes.
+  Log: the nodes run with wsrep_log_conflicts=ON, so the conflict also reaches the error log:  ./demo.sh galera-log
+  (the 1213 is not a classic InnoDB deadlock: it does not appear in SHOW ENGINE INNODB STATUS)
+  Counters: wsrep_local_bf_aborts (local transactions aborted by a replicated one) and wsrep_local_cert_failures.
+  Reset: ./demo.sh reset-galera
+
+
+
+MANUAL COMMANDS
+---------------
+Containers:      docker compose -p repl-demo ps          docker compose -p repl-demo logs --tail 50 mysql1
+Node shell:      docker compose -p repl-demo exec -e MYSQL_PWD=root source mysql -uroot bank
+From Ubuntu:       mysql -h127.0.0.1 -P3310 -uroot -proot        (3311, 3312, 3321-3323 for the others)
+Replica state:   SHOW REPLICA STATUS\G
+GTIDs:           SELECT @@global.gtid_executed;     SELECT GTID_SUBTRACT('<source set>', @@global.gtid_executed);
+Group:           SELECT MEMBER_HOST, MEMBER_STATE, MEMBER_ROLE FROM performance_schema.replication_group_members;
+ProxySQL admin:  SELECT hostgroup_id, hostname, status FROM runtime_mysql_servers;
+                 SELECT hostgroup, srv_host, status, ConnUsed, ConnFree, Queries FROM stats_mysql_connection_pool;
+
+
+CLEAN UP
+--------
+    ./clean.sh           containers, network and data are destroyed (docker compose down -v)
+
+
+EXPERIMENTS TO TRY
+------------------
+1. Step 2 with LOCK_SECONDS=600: when does Seconds_Behind_Source stop being a good signal?
+2. Step 3: put the bad value on replica1 instead. What does replica2 do, and why?
+3. Step 4: PURGE BINARY LOGS on the source before the re-point. What error do you get?
+4. Step 5: set group_replication_exit_state_action=ABORT_SERVER on a secondary and repeat test 4.
+5. Step 5: set writer_is_also_reader=0 in conf/proxysql.cnf (then ./demo.sh reset-group). After
+   test 4, where do the reads go?
+
+6. Step 6: make the second writer wait 5 seconds before its COMMIT instead of the first. Who wins now, and why?
+
+Mini-challenge: the incident of step 5 happened because the DBA could turn super_read_only off.
+Name two controls that would have stopped it, and what each one costs.
+
+
+IF SOMETHING GOES WRONG
+-----------------------
+  "Docker is not running"             start Docker Desktop
+  proxysql image will not start       DOCKER_DEFAULT_PLATFORM=linux/amd64 ./step5_group.sh
+                                      or PROXYSQL_IMAGE=proxysql/proxysql:3.0 ./step5_group.sh
+  A node is not healthy               docker compose -p repl-demo logs <service>
+  "is not applying events"            you are in the middle of step 3: ./demo.sh test2 fix; otherwise ./demo.sh up-chain
+  ProxySQL shows no servers           wait 10 seconds, the monitor needs a few checks: ./demo.sh status group
+  Edited proxysql.cnf with no effect  it is read only at the first start: ./demo.sh reset-group
+  Ports are busy                      change them in docker-compose.yml
+  terminals: no window opens          open one Ubuntu terminal per printed line (bash /tmp/repl-demo-term.XXXX)
+  "bad interpreter ... ^M"            CRLF line endings: sudo apt install -y dos2unix && dos2unix *.sh conf/*
+  "config file is world-writable"     the lab is under /mnt/c: move it to ~ (WINDOWS_SETUP.txt, section 4)
+
+STATUS OF THIS LAB: written and syntax-checked, not yet run end to end (no Docker in the build
+environment). Report any step that misbehaves.

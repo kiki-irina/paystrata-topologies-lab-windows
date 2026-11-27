@@ -1,0 +1,7 @@
+[mysqld]
+# pxc2 and pxc3 use the certificates that pxc1 generated (init_galera copies them to conf/pxc-certs).
+# Without this every container has its own self-signed CA and the nodes reject each other
+# ("certificate signature failure"). In production you create one CA and give every node its certificate.
+ssl-ca   = /certs/ca.pem
+ssl-cert = /certs/server-cert.pem
+ssl-key  = /certs/server-key.pem

@@ -1,0 +1,8 @@
+[mysqld]
+# Asynchronous chain, GTID based. server-id and report-host come from docker-compose.yml.
+log_bin                   = mysql-bin
+gtid_mode                 = ON
+enforce_gtid_consistency  = ON
+log_replica_updates       = ON
+relay_log                 = relay-bin
+innodb_buffer_pool_size   = 128M

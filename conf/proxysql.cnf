@@ -1,0 +1,63 @@
+# ProxySQL in front of the 3-node Group Replication cluster.
+# This file is only read on the first start of a fresh container.
+#
+# Hostgroups:  10 = writer, 11 = backup writer, 20 = readers, 30 = offline.
+# writer_is_also_reader=1 keeps the primary in HG20 (weight 1); the secondaries have weight 1000.
+
+datadir="/var/lib/proxysql"
+
+admin_variables=
+{
+    admin_credentials="admin:admin;radmin:radmin"
+    mysql_ifaces="0.0.0.0:6032"
+}
+
+mysql_variables=
+{
+    threads=2
+    max_connections=512
+    interfaces="0.0.0.0:6033"
+    server_version="8.4.0"
+    commands_stats=true
+    connect_retries_on_failure=3
+    monitor_username="proxysql_mon"
+    monitor_password="monitor"
+    monitor_connect_interval=2000
+    monitor_ping_interval=2000
+    monitor_groupreplication_healthcheck_interval=1500
+    monitor_groupreplication_healthcheck_timeout=800
+}
+
+mysql_group_replication_hostgroups=
+(
+    {
+        writer_hostgroup=10
+        backup_writer_hostgroup=11
+        reader_hostgroup=20
+        offline_hostgroup=30
+        active=1
+        max_writers=1
+        writer_is_also_reader=1
+        max_transactions_behind=100
+        comment="demo cluster"
+    }
+)
+
+mysql_servers=
+(
+    { address="paystrata-gr01", port=3306, hostgroup=10, weight=1,    comment="primary (writer)" },
+    { address="paystrata-gr01", port=3306, hostgroup=20, weight=1,    comment="primary also reader" },
+    { address="paystrata-gr02", port=3306, hostgroup=20, weight=1000, comment="secondary" },
+    { address="paystrata-gr03", port=3306, hostgroup=20, weight=1000, comment="secondary" }
+)
+
+mysql_users=
+(
+    { username="app", password="app", default_hostgroup=10, active=1 }
+)
+
+mysql_query_rules=
+(
+    { rule_id=1, active=1, match_digest="^SELECT .* FOR UPDATE", destination_hostgroup=10, apply=1 },
+    { rule_id=2, active=1, match_digest="^SELECT",               destination_hostgroup=20, apply=1 }
+)
